@@ -1,0 +1,1 @@
+- [cinepi UPS GPIO16](cinepi-ups-gpio16.md) — GPIO16 is UPS charge control; pulling it high cuts Pi power. GPIO6/25 also reserved.
