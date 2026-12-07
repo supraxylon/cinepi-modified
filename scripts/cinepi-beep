@@ -1,0 +1,128 @@
+#!/home/pi/.cinemate-env/bin/python3
+"""cinepi-beep: short tone sequences when recording starts or stops.
+
+Replaces Cinemate's continuous record tone. Watches the `is_recording` key in
+Cinemate's redis and plays a pattern on a buzzer pin when it changes. The
+record light is still driven by Cinemate itself (gpio_output.rec_out_pin).
+
+Runs with Cinemate's Python environment because it needs the `redis` and
+`lgpio` modules. Cinemate's own rec_tone_pin must be empty so the two do not
+fight over the pin.
+
+Usage: cinepi-beep run | test [start|stop]
+"""
+import configparser, signal, subprocess, sys, time
+
+CONF = "/etc/cinepi-beep/cinepi-beep.conf"
+DEFAULTS = dict(
+    pin="18",
+    duty="50",
+    # "frequency_hz:milliseconds" items; frequency 0 is a pause.
+    start_pattern="1200:70 0:50 1600:70 0:50 2000:120",
+    stop_pattern="",
+    poll_ms="40",
+)
+
+
+def load_conf():
+    cp = configparser.ConfigParser()
+    cp.read_dict({"beep": DEFAULTS})
+    cp.read(CONF)
+    return cp["beep"]
+
+
+def parse_pattern(text):
+    steps = []
+    for item in text.split():
+        freq, ms = item.split(":")
+        freq, ms = int(freq), int(ms)
+        if not (0 <= freq <= 10000 and 0 < ms <= 5000):
+            raise ValueError(f"pattern step out of range: {item}")
+        steps.append((freq, ms))
+    return steps
+
+
+class Buzzer:
+    def __init__(self, pin, duty):
+        import lgpio
+        self.lg, self.pin, self.duty = lgpio, pin, duty
+        self.h = lgpio.gpiochip_open(0)
+        lgpio.gpio_claim_output(self.h, pin, 0)
+
+    def play(self, steps):
+        if not steps:
+            return
+        try:
+            for freq, ms in steps:
+                if freq:
+                    self.lg.tx_pwm(self.h, self.pin, freq, self.duty)
+                    self.sounding = True
+                else:
+                    self.silence()
+                time.sleep(ms / 1000)
+        finally:
+            self.silence()
+
+    sounding = False
+
+    def silence(self):
+        # lgpio rejects a PWM-off request when no PWM is running, so only send it once.
+        if self.sounding:
+            self.sounding = False
+            try:
+                self.lg.tx_pwm(self.h, self.pin, 0, 0)
+            except Exception as exc:
+                print(f"pwm off failed: {exc}", flush=True)
+        self.lg.gpio_write(self.h, self.pin, 0)
+
+
+def as_bool(v):
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+def run():
+    import redis
+    c = load_conf()
+    patterns = {"start": parse_pattern(c["start_pattern"]),
+                "stop": parse_pattern(c["stop_pattern"])}
+    buz = Buzzer(int(c["pin"]), float(c["duty"]))
+    poll = int(c["poll_ms"]) / 1000
+    pending = []
+    signal.signal(signal.SIGUSR1, lambda *_: pending.append("start"))
+    signal.signal(signal.SIGUSR2, lambda *_: pending.append("stop"))
+    signal.signal(signal.SIGTERM, lambda *_: (buz.silence(), sys.exit(0)))
+    print(f"cinepi-beep: pin {c['pin']}, start={c['start_pattern']!r} stop={c['stop_pattern']!r}", flush=True)
+
+    r, last = None, None
+    while True:
+        while pending:
+            buz.play(patterns[pending.pop(0)])
+        try:
+            if r is None:
+                r = redis.Redis(decode_responses=True, socket_timeout=2)
+            now = as_bool(r.get("is_recording"))
+        except Exception as exc:  # redis not up yet, or restarting
+            r = None
+            time.sleep(1)
+            continue
+        # First reading only sets the baseline: no beep for a state we did not see change.
+        if last is not None and now != last:
+            print(f"recording {'started' if now else 'stopped'}", flush=True)
+            buz.play(patterns["start" if now else "stop"])
+        last = now
+        time.sleep(poll)
+
+
+def test(which):
+    sig = "USR1" if which == "start" else "USR2"
+    sys.exit(subprocess.call(["systemctl", "kill", "-s", sig, "cinepi-beep.service"]))
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if cmd == "run":
+        run()
+    elif cmd == "test":
+        test(sys.argv[2] if len(sys.argv) > 2 else "start")
+    else:
+        sys.exit(__doc__)

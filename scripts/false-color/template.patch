@@ -1,0 +1,50 @@
+67a68,102
+>         /* False color: canvas sits exactly on top of the stream image. */
+>         #fc-canvas {
+>             position: absolute;
+>             top: 0;
+>             left: 0;
+>             width: 100%;
+>             height: 100%;
+>             object-fit: contain;
+>             display: none;
+>             pointer-events: none;
+>         }
+>         #fc-legend {
+>             position: absolute;
+>             left: 0;
+>             right: 0;
+>             bottom: 0;
+>             display: none;
+>             flex-wrap: wrap;
+>             justify-content: center;
+>             gap: 4px 14px;
+>             padding: 4px 8px;
+>             font-size: 12px;
+>             color: #fff;
+>             background-color: rgba(0, 0, 0, 0.6) !important;
+>             pointer-events: none;
+>         }
+>         #fc-legend span { white-space: nowrap; background-color: transparent !important; }
+>         #fc-legend i {
+>             display: inline-block;
+>             width: 0;
+>             height: 0;
+>             margin-right: 4px;
+>             border: 6px solid #888;
+>             vertical-align: -1px;
+>         }
+107a143,147
+>         <div>False color:
+>             <select id="false-color-select">
+>                 <option value="none">Off</option>
+>             </select>
+>         </div>
+110c150,152
+<         <img id="stream" src="{{ stream_url }}" alt="Stream">
+---
+>         <img id="stream" crossorigin="anonymous" src="{{ stream_url }}" alt="Stream">
+>         <canvas id="fc-canvas"></canvas>
+>         <div id="fc-legend"></div>
+398a441
+>     <script src="{{ url_for('static', filename='js/false_color.js') }}"></script>

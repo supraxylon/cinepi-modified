@@ -1,0 +1,122 @@
+#!/bin/bash
+# cinepi-net: keep the CinePi hotspot (ap0) up alongside the Wi-Fi client (wlan0)
+# on the single built-in radio. The radio can only use ONE channel, so the AP
+# always follows the channel of the upstream network.
+# NetworkManager does the DHCP/DNS/NAT for the hotspot (ipv4.method=shared).
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+STA=wlan0
+AP=ap0
+CON="CinePi-AP-Hotspot"      # must contain "Hotspot" so Cinemate reports it as active
+INTERVAL=15
+
+log() { echo "$*"; }
+
+ensure_ap_iface() {
+    [ -d "/sys/class/net/$AP" ] && return 0
+    rfkill unblock wifi
+    log "creating $AP on $STA"
+    iw dev "$STA" interface add "$AP" type __ap || return 1
+    sleep 3
+}
+
+sta_state()   { nmcli -g GENERAL.STATE dev show "$STA" 2>/dev/null | cut -d' ' -f1; }
+chan_of()     { iw dev "$1" info 2>/dev/null | awk '$1=="channel"{print $2; exit}'; }
+ap_active()   { nmcli -t -f NAME,DEVICE con show --active | grep -qxF "$CON:$AP"; }
+ap_cfg_chan() { nmcli -g 802-11-wireless.channel con show "$CON" 2>/dev/null; }
+
+set_ap_chan() {
+    local ch=$1 band=bg
+    [ "$ch" -gt 14 ] && band=a
+    log "hotspot channel -> $ch (band $band)"
+    nmcli con mod "$CON" 802-11-wireless.band "$band" 802-11-wireless.channel "$ch"
+}
+
+ap_up() { nmcli --wait 25 con up "$CON" ifname "$AP" >/dev/null; }
+
+# Prints "<channel>\t<profile name>" for the strongest visible saved network.
+find_known() {
+    declare -A known
+    local name type ssid mode auto
+    while IFS=: read -r name type; do
+        [ "$type" = "802-11-wireless" ] || continue
+        mode=$(nmcli -g 802-11-wireless.mode con show "$name" 2>/dev/null)
+        auto=$(nmcli -g connection.autoconnect con show "$name" 2>/dev/null)
+        [ "$mode" = "ap" ] && continue
+        [ "$auto" = "yes" ] || continue
+        ssid=$(nmcli -g 802-11-wireless.ssid con show "$name" 2>/dev/null)
+        [ -n "$ssid" ] && known["$ssid"]=$name
+    done < <(nmcli -t -f NAME,TYPE con show)
+    [ ${#known[@]} -eq 0 ] && return 1
+
+    local ch sig rest
+    while IFS=: read -r sig ch rest; do
+        ssid=${rest//\:/:}
+        if [ -n "$ssid" ] && [ -n "${known[$ssid]}" ]; then
+            printf '%s\t%s\n' "$ch" "${known[$ssid]}"
+            return 0
+        fi
+    done < <(nmcli -t -f SIGNAL,CHAN,SSID dev wifi list ifname "$STA" --rescan auto 2>/dev/null | sort -t: -k1,1nr)
+    return 1
+}
+
+sync_once() {
+    ensure_ap_iface || { log "cannot create $AP"; return 1; }
+    local st ch target prof ssid
+    st=$(sta_state)
+
+    if [ "$st" = 100 ]; then
+        # Upstream connected: hotspot must sit on the same channel.
+        ch=$(chan_of "$STA")
+        # Dual-band upstream: stay on 2.4 GHz when the network offers it, so the
+        # client does not hop bands and drag the hotspot with it.
+        if [ -n "$ch" ] && [ "$ch" -gt 14 ]; then
+            prof=$(nmcli -g GENERAL.CONNECTION dev show "$STA")
+            ssid=$(nmcli -g 802-11-wireless.ssid con show "$prof" 2>/dev/null)
+            if [ -n "$ssid" ] && nmcli -t -f CHAN,SSID dev wifi list ifname "$STA"                     | awk -F: -v s="$ssid" '{c=$1; sub(/^[^:]*:/,""); gsub(/\:/,":")} $0==s && c<=14 {f=1} END{exit !f}'; then
+                log "pinning '$prof' to 2.4 GHz"
+                nmcli con mod "$prof" 802-11-wireless.band bg
+                nmcli --wait 30 con up "$prof" ifname "$STA" >/dev/null 2>&1
+                ch=$(chan_of "$STA")
+            fi
+        fi
+        if [ -n "$ch" ] && [ "$ch" != "$(ap_cfg_chan)" ]; then
+            set_ap_chan "$ch"
+            ap_active && ap_up
+        fi
+    elif [ "$st" = 30 ]; then
+        # Upstream disconnected: is a saved network in range?
+        if target=$(find_known); then
+            ch=${target%%$'\t'*}
+            prof=${target#*$'\t'}
+            if [ "$ch" != "$(ap_cfg_chan)" ]; then
+                set_ap_chan "$ch"
+                ap_active && ap_up
+            fi
+            log "connecting $STA to '$prof' (channel $ch)"
+            nmcli --wait 30 con up "$prof" ifname "$STA" >/dev/null 2>&1 \
+                || log "connect to '$prof' failed"
+        fi
+    fi
+
+    if ! ap_active; then
+        log "starting hotspot"
+        ap_up || log "hotspot start failed"
+    fi
+}
+
+case "${1:-run}" in
+    run)
+        # Give the client a moment at boot so the AP starts on the right channel.
+        ensure_ap_iface
+        for _ in $(seq 10); do
+            [ "$(sta_state)" = 100 ] && break
+            sleep 2
+        done
+        while true; do sync_once; sleep "$INTERVAL"; done ;;
+    sync)   sync_once ;;
+    status)
+        nmcli -f DEVICE,TYPE,STATE,CONNECTION dev status
+        echo "wlan0 channel: $(chan_of "$STA")   ap0 channel: $(chan_of "$AP")"
+        iw dev "$AP" station dump 2>/dev/null | grep -c '^Station' | sed 's/^/hotspot clients: /' ;;
+    *) echo "usage: $0 [run|sync|status]"; exit 2 ;;
+esac

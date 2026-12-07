@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""cinepi-power: UPS battery watchdog for the CinePi.
+
+Reads the UPS fuel gauge (MAX1704x at I2C 0x36) and the UPS "external power
+present" pin, lights a warning LED when the battery is low, runs hook scripts
+on every state change, and shuts the Pi down cleanly when it is running on
+battery and the battery is critically low.
+
+Safety rules (to avoid boot -> shutdown loops and false shutdowns):
+  * Never shut down while external power is present.
+  * Never shut down on a failed/implausible gauge reading.
+  * A condition must hold for several samples in a row before it counts.
+  * No battery shutdown during the boot grace period, unless the cell is at
+    the emergency voltage floor.
+  * GPIO16 (UPS charge control) is never touched.
+"""
+import configparser, os, struct, subprocess, sys, threading, time
+
+CONF = "/etc/cinepi-power/cinepi-power.conf"
+HOOKS = "/etc/cinepi-power/hooks.d"
+STATE_DIR = "/run/cinepi-power"
+DEFAULTS = dict(
+    i2c_bus=1, gauge_addr=0x36,
+    ac_pin=6,            # UPS drives this HIGH while external power is present
+    led_pin=25,          # low-battery warning LED (active high)
+    interval=5,          # seconds between samples
+    samples=3,           # consecutive samples needed to change state
+    low_soc=25, low_volts=3.55,
+    crit_soc=10, crit_volts=3.30,
+    emergency_volts=3.10,
+    boot_grace=120,      # seconds after boot before a battery shutdown is allowed
+    stop_recording_wait=4,
+)
+
+def load_conf():
+    c = dict(DEFAULTS)
+    p = configparser.ConfigParser()
+    if p.read(CONF) and p.has_section("power"):
+        for k, v in p.items("power"):
+            if k in c:
+                c[k] = type(DEFAULTS[k])(int(v, 0) if isinstance(DEFAULTS[k], int) else float(v))
+    return c
+
+def log(msg):
+    print(msg, flush=True)
+
+# ---------------------------------------------------------------- hardware
+def pinctrl(*args):
+    return subprocess.run(["/usr/bin/pinctrl", *map(str, args)],
+                          capture_output=True, text=True).stdout
+
+def read_ac(c):
+    out = pinctrl("get", c["ac_pin"])
+    if "| hi" in out: return True
+    if "| lo" in out: return False
+    return None
+
+def read_gauge(c):
+    """Return (volts, soc) or (None, None) if the gauge cannot be read."""
+    try:
+        import smbus2
+        with smbus2.SMBus(c["i2c_bus"]) as bus:
+            def rd(reg):
+                return struct.unpack(">H", struct.pack("<H", bus.read_word_data(c["gauge_addr"], reg)))[0]
+            volts = rd(0x02) * 78.125 / 1_000_000
+            soc = rd(0x04) / 256.0
+        if not (2.0 <= volts <= 4.6) or not (0 <= soc <= 110):
+            return None, None
+        return volts, min(soc, 100.0)
+    except Exception:
+        return None, None
+
+def read_inputs(c):
+    """Real hardware, or a simulation file 'ac soc volts' (ac = 1/0)."""
+    sim = os.environ.get("CINEPI_POWER_SIM")
+    if sim:
+        try:
+            a, s, v = open(sim).read().split()[:3]
+            return a == "1", (None if v == "x" else float(v)), (None if s == "x" else float(s))
+        except Exception:
+            return None, None, None
+    v, s = read_gauge(c)
+    return read_ac(c), v, s
+
+class Led:
+    """off / on / blink, driven with pinctrl so no GPIO line stays claimed."""
+    def __init__(self, pin):
+        self.pin, self.mode = pin, "off"
+        threading.Thread(target=self._run, daemon=True).start()
+    def set(self, mode):
+        self.mode = mode
+    def _write(self, on):
+        pinctrl("set", self.pin, "op", "dh" if on else "dl")
+    def _run(self):
+        phase = False
+        while True:
+            if self.mode == "blink":
+                phase = not phase
+                self._write(phase); time.sleep(0.25)
+            else:
+                self._write(self.mode == "on"); time.sleep(1)
+
+# ------------------------------------------------------------------- logic
+class Debounce:
+    """A boolean that only flips after `n` identical samples in a row."""
+    def __init__(self, n, initial=False):
+        self.n, self.value, self.count = n, initial, 0
+    def update(self, sample):
+        if sample is None or sample == self.value:
+            self.count = 0
+        else:
+            self.count += 1
+            if self.count >= self.n:
+                self.value, self.count = sample, 0
+                return True
+        return False
+
+def classify(c, volts, soc, was_low):
+    """Return (low, critical, emergency); None means 'unknown, keep state'."""
+    if volts is None or soc is None:
+        return None, None, False
+    hyst_soc, hyst_v = (5, 0.10) if was_low else (0, 0)
+    low = soc <= c["low_soc"] + hyst_soc or volts <= c["low_volts"] + hyst_v
+    crit = soc <= c["crit_soc"] or volts <= c["crit_volts"]
+    return low, crit, volts <= c["emergency_volts"]
+
+def run_hooks(event, ac, volts, soc):
+    log(f"event: {event}")
+    if not os.path.isdir(HOOKS):
+        return
+    env = dict(os.environ, POWER_EVENT=event, POWER_AC="1" if ac else "0",
+               POWER_VOLTS="" if volts is None else f"{volts:.3f}",
+               POWER_SOC="" if soc is None else f"{soc:.1f}")
+    for name in sorted(os.listdir(HOOKS)):
+        path = os.path.join(HOOKS, name)
+        if os.access(path, os.X_OK) and not os.path.isdir(path):
+            try:
+                subprocess.run([path, event], env=env, timeout=20)
+            except Exception as exc:
+                log(f"hook {name} failed: {exc}")
+
+def uptime():
+    fake = os.environ.get("CINEPI_POWER_FAKE_UPTIME")
+    return float(fake) if fake else float(open("/proc/uptime").read().split()[0])
+
+def shutdown(c, reason, ac, volts, soc):
+    log(f"SHUTDOWN: {reason}")
+    run_hooks("shutdown", ac, volts, soc)
+    if os.environ.get("CINEPI_POWER_DRY_RUN"):
+        log("dry run: not powering off")
+        return
+    # Ask Cinemate/cinepi-raw to stop recording so the clip is closed cleanly.
+    subprocess.run("redis-cli set is_recording 0 && redis-cli publish cp_controls is_recording",
+                   shell=True, capture_output=True, timeout=5)
+    time.sleep(c["stop_recording_wait"])
+    subprocess.run(["sync"])
+    subprocess.run(["systemctl", "poweroff"])
+
+def write_status(ac, volts, soc, low, crit, note):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_DIR + "/status.tmp"
+    with open(tmp, "w") as f:
+        f.write(f"ac={'unknown' if ac is None else int(ac)}\n"
+                f"volts={'' if volts is None else f'{volts:.3f}'}\n"
+                f"soc={'' if soc is None else f'{soc:.1f}'}\n"
+                f"low={int(low)}\ncritical={int(crit)}\nnote={note}\n")
+    os.replace(tmp, STATE_DIR + "/status")
+
+def daemon():
+    c = load_conf()
+    pinctrl("set", c["ac_pin"], "ip", "pd")   # pull-down: a floating pin reads "no power"
+    led = Led(c["led_pin"])
+    ac = Debounce(c["samples"], initial=True)  # assume powered until proven otherwise
+    low = Debounce(c["samples"])
+    crit = Debounce(c["samples"])
+    emerg = Debounce(c["samples"])
+    log(f"cinepi-power started: low<={c['low_soc']}%/{c['low_volts']}V "
+        f"critical<={c['crit_soc']}%/{c['crit_volts']}V grace={c['boot_grace']}s")
+    warned_grace = False
+    while True:
+        ac_now, volts, soc = read_inputs(c)
+        l, k, e = classify(c, volts, soc, low.value)
+
+        if ac.update(ac_now):
+            run_hooks("ac-restored" if ac.value else "ac-lost", ac.value, volts, soc)
+        if low.update(l):
+            run_hooks("low" if low.value else "low-cleared", ac.value, volts, soc)
+        if crit.update(k):
+            run_hooks("critical" if crit.value else "critical-cleared", ac.value, volts, soc)
+        emerg.update(e if e is not None else None)
+
+        note = "ok"
+        if volts is None:
+            note = "gauge unreadable"
+        elif ac.value and volts >= 4.15 and soc < 30:
+            note = "gauge implausible on external power: battery probably missing"
+
+        on_battery = ac.value is False
+        if on_battery and crit.value:
+            led.set("blink")
+        elif low.value:
+            led.set("on")
+        else:
+            led.set("off")
+
+        if on_battery and volts is not None:
+            if emerg.value:
+                shutdown(c, f"battery at emergency floor ({volts:.2f} V)", ac.value, volts, soc)
+                return
+            if crit.value:
+                if uptime() >= c["boot_grace"]:
+                    shutdown(c, f"on battery and critical ({soc:.0f}% / {volts:.2f} V)",
+                             ac.value, volts, soc)
+                    return
+                if not warned_grace:
+                    log("battery critical during boot grace period: shutdown deferred")
+                    warned_grace = True
+                note = "critical, waiting for boot grace period"
+
+        write_status(ac.value, volts, soc, low.value, crit.value, note)
+        time.sleep(c["interval"])
+
+def status():
+    c = load_conf()
+    ac_now, volts, soc = read_ac(c), *read_gauge(c)
+    print("external power:", {True: "present", False: "ABSENT (on battery)", None: "unknown"}[ac_now])
+    print("battery:", "gauge unreadable" if volts is None else f"{soc:.0f}%  {volts:.2f} V")
+    try:
+        print("--- daemon state ---"); print(open(STATE_DIR + "/status").read().strip())
+    except OSError:
+        print("daemon state: not running")
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if cmd == "run":
+        daemon()
+    elif cmd == "status":
+        status()
+    elif cmd == "led" and len(sys.argv) > 2:
+        pinctrl("set", load_conf()["led_pin"], "op", "dh" if sys.argv[2] == "on" else "dl")
+    else:
+        print("usage: cinepi-power [run|status|led on|led off]"); sys.exit(2)

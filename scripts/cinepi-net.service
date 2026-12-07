@@ -1,0 +1,14 @@
+[Unit]
+Description=CinePi dual-mode Wi-Fi (client + hotspot with internet sharing)
+Wants=NetworkManager.service
+After=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/cinepi-net run
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

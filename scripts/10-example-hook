@@ -1,0 +1,6 @@
+#!/bin/sh
+# Example hook. Copy to /etc/cinepi-power/hooks.d/ and make it executable.
+# Called with the event name as $1:
+#   ac-lost, ac-restored, low, low-cleared, critical, critical-cleared, shutdown
+# Also available: $POWER_AC (1/0), $POWER_SOC (percent), $POWER_VOLTS
+logger -t cinepi-power-hook "event=$1 ac=$POWER_AC soc=$POWER_SOC volts=$POWER_VOLTS"
